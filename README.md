@@ -35,7 +35,11 @@ This module is a **Marlin‑compatibility layer** that runs *inside* Klippy and 
 - **`M155` temperature auto‑report** — temps keep updating even while a long command runs.
 - **`M115`** advertises a Marlin firmware name and the capabilities the TFT needs (`AUTOREPORT_TEMP:1`, `SDCARD:1`, `AUTOREPORT_SD_STATUS:0`).
 - **Host print progress** — detects a print start from `print_stats`, tells the TFT (`File opened: …`), which makes the TFT open its print screen and poll `M27` (answered with live `SD printing byte X/Y`).
-- **Marlin → Klipper translations**: `G29`→`BED_MESH_CALIBRATE`, `M420 S1`→`BED_MESH_PROFILE LOAD=default` / else `BED_MESH_CLEAR`, `M851 Z`→`SET_GCODE_OFFSET`, `M24`/`M25`/`M524`→`RESUME`/`PAUSE`/`CANCEL_PRINT`.
+- **Onboard SD browser** — the TFT's *Onboard SD* menu lists Klipper's `virtual_sdcard` files (newest first, sub‑folders included) and can start them. See [Printing from the TFT](#printing-from-the-tft).
+- **Host → TFT live updates** — pause / resume / cancel done in Mainsail/Fluidd are mirrored on the TFT (`//action:pause|resume|cancel`), plus layer number (`Layer Left X/Y`, needs `SET_PRINT_STATS_INFO` from the slicer), part‑fan speed (`M106 P0 S…`) and `M117` messages. Changes the TFT asked for itself are not echoed back.
+- **Multi‑extruder** temperature reports (`T0:`/`T1:`…) — auto‑detected from `[extruder1]` etc.; single‑extruder output is unchanged.
+- **Marlin → Klipper translations**: `G29`→`BED_MESH_CALIBRATE`, `M420 S1`→`BED_MESH_PROFILE LOAD=default` / else `BED_MESH_CLEAR`, `M851 Z`→`SET_GCODE_OFFSET`, `M290 Z` (babystep)→`SET_GCODE_OFFSET Z_ADJUST=… MOVE=1`, `M24`/`M25`/`M524`→`RESUME`/`PAUSE`/`CANCEL_PRINT`.
+- **Optional `M300`** → plays tones on the TFT buzzer (`enable_m300: True`).
 - **Garbage‑byte tolerant** — the TFT occasionally injects junk bytes (e.g. `0xFD`) before a command; the bridge decodes with `errors='ignore'` and never forwards raw junk into Klipper (a naive bridge crashes on the UTF‑8 decode here).
 
 ---
@@ -69,6 +73,10 @@ tft_baud: 115200
 # optional:
 # busy_interval: 2.0      # seconds between "busy: processing" keepalives
 # machine_type: Ender-3   # reported in M115
+# extruder_count: 0       # 0 = auto-detect [extruder], [extruder1], ...
+# host_actions: True      # push pause/resume/cancel, layer, fan, M117 to the TFT
+# enable_m300: False      # register M300 -> TFT buzzer (off by default: it
+#                         # conflicts with an existing [gcode_macro M300])
 ```
 You also need the standard Mainsail/Fluidd objects (usually already present):
 ```ini
@@ -122,6 +130,16 @@ The bridge watches `print_stats.state` on a 1 s timer and emits `File opened:` o
 
 ---
 
+## Printing from the TFT
+
+With `onboard_sd:1`, the TFT's **Onboard SD** menu shows the files from Klipper's `virtual_sdcard` folder:
+
+- The list is answered by the bridge (`M20`), **newest first**, sub‑folders included. The TFT stores the whole reply in a 5000‑byte buffer (`CMD_MAX_REV`), so the bridge stops at ~4200 bytes — on big libraries only the newest files appear; older ones stay printable from the web UI.
+- The TFT cuts names at the first space, so spaces are shown as `_` and mapped back to the real file. Files whose names contain `*`, `;`, `"` or non‑ASCII characters, or whose extension is not lower‑case `.gcode`/`.gco`/`.g` (Klipper's own rule), are not listed.
+- Selecting a file (`M23`) is answered by the bridge; *Print* (`M24`) runs `SDCARD_PRINT_FILE`, which — unlike Klipper's `M23` — also opens files in sub‑folders.
+
+---
+
 ## Command handling
 
 | From TFT | Bridge does |
@@ -133,11 +151,15 @@ The bridge watches `print_stats.state` on a 1 s timer and emits `File opened:` o
 | `M27` | local SD/print status |
 | `M115` | local Marlin capability report |
 | `M155 S<n>` | starts/stops local temperature auto‑report |
-| `M92`, `M211`, `M500`‑`M503` | quietly acked (no‑op) |
+| `M20` / `M23` | local file list / file selection (see above) |
+| `M21` / `M22` | local `SD card ok` / ok |
+| `M92`, `M150`, `M211`, `M500`‑`M503` | quietly acked (no‑op) — forwarded instead if you defined a `[gcode_macro]` with that name |
+| `M290 Z<v>` | → `SET_GCODE_OFFSET Z_ADJUST=<v> MOVE=1` |
 | `G29` | → `BED_MESH_CALIBRATE` |
 | `M420 S1` / else | → `BED_MESH_PROFILE LOAD=default` / `BED_MESH_CLEAR` |
 | `M851 Z<v>` | → `SET_GCODE_OFFSET Z=<v> MOVE=0` |
-| `M24` / `M25` / `M524` | → `RESUME` / `PAUSE` / `CANCEL_PRINT` |
+| `M24` | paused → `RESUME`; file picked on the TFT → `SDCARD_PRINT_FILE`; else forwarded |
+| `M25` / `M524` | → `PAUSE` / `CANCEL_PRINT` |
 | everything else | `gcode.run_script(...)`, then one `ok`; long commands get `busy: processing` keepalives |
 
 ---
@@ -145,7 +167,7 @@ The bridge watches `print_stats.state` on a 1 s timer and emits `File opened:` o
 ## Known limitations
 
 - **Klipper host restart** (`systemctl restart klipper`, or saving the config in Mainsail) drops the serial for ~9 s, which is longer than the TFT's hard ~5 s ACK timeout → the TFT shows a modal `ACK timed out` that you must dismiss with **OK**. Restarting just the **printer/MCU** is fine (the klippy host process stays up, the bridge keeps the port). A fully restart‑proof version would run the bridge as a separate process holding the port independently of Klipper — contributions welcome.
-- The TFT's on‑board SD **file browser** is empty — the files live in Klipper's `virtual_sdcard`. Start prints from Mainsail/Fluidd; the TFT mirrors status and gives pause/resume/cancel.
+- The Onboard SD list is capped by the TFT's receive buffer (see [Printing from the TFT](#printing-from-the-tft)).
 
 ---
 
@@ -158,9 +180,21 @@ Other BTT TFTs (TFT24/28/35/43/50, V3) in Touch Mode should work the same way �
 
 ---
 
+## Development
+
+Offline tests against a minimal fake of the Klipper API (no printer needed):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+---
+
 ## Credits
 
-Rewrite of the transparent‑bridge idea from [`oldhui-uk/tftbridge`](https://github.com/oldhui-uk/tftbridge), turned into a full Marlin‑compatibility layer. TFT firmware behaviour reverse‑engineered from [`BIGTREETECH-TouchScreenFirmware`](https://github.com/bigtreetech/BIGTREETECH-TouchScreenFirmware) source (`Printing.c`, `Mainboard_AckHandler.c`).
+Rewrite of the transparent‑bridge idea from [`oldhui-uk/tftbridge`](https://github.com/oldhui-uk/tftbridge), turned into a full Marlin‑compatibility layer. TFT firmware behaviour reverse‑engineered from [`BIGTREETECH-TouchScreenFirmware`](https://github.com/bigtreetech/BIGTREETECH-TouchScreenFirmware) source (`Printing.c`, `Mainboard_AckHandler.c`, `Gcode/gcode.c`, `Gcode/mygcodefs.c`).
+
+The Onboard SD browser, host pause/resume sync, layer/fan updates and M300 support were proposed by [@ankurvivid](https://github.com/ankurvivid) in [#6](https://github.com/oterek/klipper-btt-tft-bridge/issues/6). Thanks to [@ahanifen](https://github.com/ahanifen) ([tftbridge fork](https://github.com/ahanifen/tftbridge)) for documenting the TFT's 5000‑byte list buffer and its first‑space filename cut.
 
 ## License
 

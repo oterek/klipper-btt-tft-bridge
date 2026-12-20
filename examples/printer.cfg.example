@@ -11,6 +11,10 @@ tft_baud: 115200
 # Optional tunables (defaults shown):
 # busy_interval: 2.0       # seconds between "echo:busy: processing" keepalives
 # machine_type: Ender-3    # string reported in the M115 reply
+# extruder_count: 0        # 0 = auto-detect [extruder], [extruder1], ...
+# host_actions: True       # push pause/resume/cancel, layer, fan, M117 to TFT
+# enable_m300: False       # register M300 -> TFT buzzer (conflicts with an
+#                          # existing [gcode_macro M300], so off by default)
 
 # These are standard Mainsail/Fluidd objects and are required for full
 # functionality (print progress, pause/resume). They are usually already

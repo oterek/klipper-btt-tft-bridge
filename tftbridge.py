@@ -14,12 +14,46 @@
 #     with periodic "echo:busy: processing" instead of a premature "ok"
 #     (the old double-ok was the root cause of "ACK timed out");
 #   * Marlin-only commands are translated to Klipper equivalents (G29, M420,
-#     M851, M24/M25/M524); unsupported ones are acked quietly.
+#     M851, M290, M24/M25/M524); unsupported ones are acked quietly;
+#   * the TFT's "Onboard SD" browser lists Klipper's virtual_sdcard files
+#     (M20) and can start them (M23 + M24);
+#   * host-side state changes are pushed to the TFT: print start/end, pause,
+#     resume, cancel, layer number, part fan speed and M117 messages.
 #
 # Replaces the transparent oldhui-uk tftbridge.
 
 import logging
+import os
+import re
 import serial
+
+# Leading junk the TFT sometimes emits before a command (e.g. 0xFD bytes that
+# survive as stray punctuation after ASCII decoding). Idea from @ankurvivid's
+# V2 proposal (issue #6).
+_NOISE_RE = re.compile(r'^[^A-Za-z0-9/;]+')
+
+# Marlin commands Klipper has no equivalent for: acked locally as a no-op,
+# unless the user defined a gcode_macro with the same name (then forwarded).
+_QUIET_CMDS = frozenset(('M92', 'M150', 'M211', 'M500', 'M501', 'M502',
+                         'M503'))
+
+# Same list (and case-sensitive match) as klippy/extras/virtual_sdcard.py:
+# a file with another extension could be listed but never opened by Klipper.
+_GCODE_EXTS = ('gcode', 'g', 'gco')
+
+# The TFT collects the whole M20 reply in a 5000-byte buffer (CMD_MAX_REV in
+# TFT/src/User/API/Gcode/gcode.h); anything beyond is lost, including the
+# closing "End file list", which leaves the file browser hanging. Stay well
+# below it.
+_M20_MAX_BYTES = 4200
+
+# Characters that cannot survive the round trip TFT -> bridge -> Klipper:
+# '*' is cut as a checksum, ';' starts a comment, '"' breaks FILENAME="...".
+_BAD_NAME_CHARS = frozenset('*;"\r\n')
+
+# How long a TFT-initiated pause/resume/cancel/start is remembered, so the
+# resulting print_stats transition is not echoed back to the TFT.
+_EXPECT_TIMEOUT = 30.
 
 
 class TftBridge:
@@ -40,15 +74,30 @@ class TftBridge:
         # Tunables.
         self.busy_interval = config.getfloat('busy_interval', 2., above=0.)
         self.machine_type = config.get('machine_type', 'Ender-3')
+        # 0 = auto-detect from [extruder], [extruder1], ...
+        self.extruder_count = config.getint('extruder_count', 0, minval=0)
+        # Push pause/resume/cancel, layer, fan and M117 updates to the TFT.
+        self.host_actions = config.getboolean('host_actions', True)
 
         self.gcode = self.printer.lookup_object('gcode')
+        # Optional M300 -> TFT buzzer. Off by default: many configs already
+        # define [gcode_macro M300], and registering it twice is a config
+        # error.
+        if config.getboolean('enable_m300', False):
+            self.gcode.register_command(
+                'M300', self.cmd_M300,
+                desc="Play a tone on the BTT TFT buzzer (S=Hz P=ms)")
 
         self.tft = None
         self.fd_handle = None
         self.rx_buf = b''
+        # Queue of (script, tag) for the serialized command pump.
         self.cmd_queue = []
         self.processing = False
         self.output_hooked = False
+        # True while a TFT-started SDCARD_PRINT_FILE runs: its "File opened:"
+        # echo must not reach the TFT (see _relay_klipper_output).
+        self.mute_sd_open = False
 
         self.autoreport_interval = 0.
         self.autoreport_timer = self.reactor.register_timer(
@@ -60,12 +109,25 @@ class TftBridge:
         self.print_state = None
         self.printwatch_timer = self.reactor.register_timer(
             self._printwatch_event)
+        self._reset_watch_state()
+
+        # Onboard SD browser: name shown on the TFT (lower-case) -> real path
+        # relative to virtual_sdcard, plus the file picked by the last M23.
+        self.sd_names = {}
+        self.sd_selected = None
 
         self.printer.register_event_handler('klippy:ready', self._handle_ready)
         self.printer.register_event_handler('klippy:disconnect',
                                             self._handle_disconnect)
         logging.info("TFTBridge: configured for %s @ %d",
                      self.tft_device, self.tft_baud)
+
+    def _reset_watch_state(self):
+        self.last_layer = None
+        self.last_fan_pwm = None
+        self.last_message = None
+        # print_stats state -> deadline, for transitions the TFT asked for.
+        self.expect = {}
 
     # ------------------------------------------------------------------ #
     # Lifecycle
@@ -87,6 +149,7 @@ class TftBridge:
             self.gcode.register_output_handler(self._relay_klipper_output)
             self.output_hooked = True
         self.print_state = None
+        self._reset_watch_state()
         self.reactor.update_timer(self.printwatch_timer,
                                   self.reactor.monotonic() + 1.)
         logging.info("TFTBridge: ready, listening on %s", self.tft_device)
@@ -131,6 +194,12 @@ class TftBridge:
             s = line.strip()
             if not s or s == 'ok' or s.startswith('ok '):
                 continue
+            if self.mute_sd_open and (s.startswith('File opened:')
+                                      or s == 'File selected'):
+                # The TFT already got this reply to its own M23. A second,
+                # unsolicited "File opened:" would make it treat the job as a
+                # remote-host print and reopen its print screen.
+                continue
             self._send(s + '\r\n')
 
     def _tft_readable(self, eventtime):
@@ -161,7 +230,7 @@ class TftBridge:
     # ------------------------------------------------------------------ #
     def _classify(self, raw):
         try:
-            text = raw.decode('ascii', 'ignore').strip()
+            text = _NOISE_RE.sub('', raw.decode('ascii', 'ignore').strip())
         except Exception:
             return
         # Strip optional Marlin line number (N123 ...) and checksum (*42).
@@ -198,67 +267,123 @@ class TftBridge:
         if cmd in ('M220', 'M221'):
             if self._param(text, 'S') is not None:
                 # Setting -> Klipper supports M220/M221 natively; forward it.
-                self.cmd_queue.append(text)
+                self._queue(text)
             else:
                 # Query -> report current value (a bare M220/M221 forwarded to
                 # Klipper would reset the factor to 100%).
                 self._send(self._factor_report(cmd))
             return
 
+        # --- Onboard SD browser (Klipper's virtual_sdcard) ---
+        if cmd == 'M21':
+            # The TFT mounts "onboard SD" before listing it; it waits for
+            # "SD card " followed by "ok" (request_M21 in gcode.c).
+            if self._vsd() is not None:
+                self._send('echo:SD card ok\r\nok\r\n')
+            else:
+                self._send('echo:No SD card\r\nok\r\n')
+            return
+        if cmd == 'M22':
+            self._send('ok\r\n')
+            return
+        if cmd == 'M20':
+            self._send(self._sd_file_list(text))
+            return
+        if cmd == 'M23':
+            self._sd_select(text)
+            return
+
         # --- quietly acked: Klipper has no equivalent / no-op ---
-        if cmd in ('M92', 'M211', 'M500', 'M501', 'M502', 'M503'):
+        if cmd in _QUIET_CMDS and not self._has_handler(cmd):
             self._send('ok\r\n')
             return
 
         # --- Marlin -> Klipper translations ---
         translated = self._translate(cmd, text)
         if translated is not None:
-            self.cmd_queue.append(translated)
+            self._queue(*translated)
             return
 
         # --- everything else: forward verbatim ---
-        self.cmd_queue.append(text)
+        self._queue(text)
 
     def _translate(self, cmd, text):
+        # Returns (script, tag) or None. An empty script just acks.
         if cmd == 'G29':
-            return 'BED_MESH_CALIBRATE'
+            return ('BED_MESH_CALIBRATE', None)
         if cmd == 'M420':
             if self._param(text, 'S') == 1.:
-                return 'BED_MESH_PROFILE LOAD=default'
-            return 'BED_MESH_CLEAR'
+                return ('BED_MESH_PROFILE LOAD=default', None)
+            return ('BED_MESH_CLEAR', None)
         if cmd == 'M851':
             z = self._param(text, 'Z')
             if z is None:
-                return 'SET_GCODE_OFFSET Z=0'
-            return 'SET_GCODE_OFFSET Z=%.3f MOVE=0' % z
+                return ('SET_GCODE_OFFSET Z=0', None)
+            return ('SET_GCODE_OFFSET Z=%.3f MOVE=0' % z, None)
+        if cmd == 'M290':
+            # Babystep menu (enabled by Cap:BABYSTEPPING:1): live Z nudge.
+            z = self._param(text, 'Z')
+            if z is None:
+                return ('', None)
+            return ('SET_GCODE_OFFSET Z_ADJUST=%.3f MOVE=1' % z, None)
         if cmd == 'M24':
-            return 'RESUME'
+            state = self._print_info()[0]
+            if state == 'paused':
+                self._expect('printing')
+                return ('RESUME', None)
+            if self.sd_selected is not None:
+                # Start the file picked in the TFT's Onboard SD browser.
+                # SDCARD_PRINT_FILE (unlike Klipper's M23) also finds files in
+                # sub-folders.
+                path, self.sd_selected = self.sd_selected, None
+                self._expect('printing')
+                return ('SDCARD_PRINT_FILE FILENAME="%s"' % path,
+                        'tft_sd_start')
+            # Nothing selected on the TFT: let Klipper's own M24 decide
+            # (e.g. a file selected with M23 from the console).
+            return ('M24', None)
         if cmd == 'M25':
-            return 'PAUSE'
+            self._expect('paused')
+            return ('PAUSE', None)
         if cmd == 'M524':
-            return 'CANCEL_PRINT'
+            self._expect('cancelled')
+            return ('CANCEL_PRINT', None)
         return None
+
+    def _has_handler(self, cmd):
+        # A user [gcode_macro] with this name takes precedence over the
+        # built-in no-op.
+        return cmd in getattr(self.gcode, 'ready_gcode_handlers', {})
 
     # ------------------------------------------------------------------ #
     # Serialized command pump
     # ------------------------------------------------------------------ #
+    def _queue(self, script, tag=None):
+        self.cmd_queue.append((script, tag))
+
     def _pump(self):
         if self.processing or not self.cmd_queue:
             return
         self.processing = True
         try:
             while self.cmd_queue:
-                cmd = self.cmd_queue.pop(0)
+                cmd, tag = self.cmd_queue.pop(0)
+                if not cmd:
+                    self._send('ok\r\n')
+                    continue
                 # Keep the TFT ACK timer alive while the command runs.
                 self.reactor.update_timer(
                     self.busy_timer,
                     self.reactor.monotonic() + self.busy_interval)
+                self.mute_sd_open = (tag == 'tft_sd_start')
                 try:
                     self.gcode.run_script(cmd)
                 except Exception as e:
                     info = str(e).replace('\n', ' ').replace('\r', ' ')
                     logging.warning("TFTBridge: cmd %r failed: %s", cmd, info)
                     self._send('echo:%s\r\n' % info)
+                finally:
+                    self.mute_sd_open = False
                 self.reactor.update_timer(self.busy_timer, self.reactor.NEVER)
                 self._send('ok\r\n')
         finally:
@@ -302,10 +427,40 @@ class TftBridge:
         except Exception:
             return (0., 0.)
 
+    def _extruder_names(self):
+        # Klipper names extruders "extruder", "extruder1", "extruder2", ...
+        if self.extruder_count > 0:
+            count = self.extruder_count
+        else:
+            count = 1
+            while self.printer.lookup_object('extruder%d' % count,
+                                             None) is not None:
+                count += 1
+        return ['extruder'] + ['extruder%d' % i for i in range(1, count)]
+
+    def _active_extruder(self):
+        th = self.printer.lookup_object('toolhead', None)
+        try:
+            return th.get_status(self.reactor.monotonic())['extruder']
+        except Exception:
+            return 'extruder'
+
     def _temp_report(self, with_ok):
-        t, tt = self._heater('extruder')
+        names = self._extruder_names()
         b, bt = self._heater('heater_bed')
-        body = 'T:%.1f /%.1f B:%.1f /%.1f @:0 B@:0' % (t, tt, b, bt)
+        if len(names) == 1:
+            t, tt = self._heater('extruder')
+            body = 'T:%.1f /%.1f B:%.1f /%.1f @:0 B@:0' % (t, tt, b, bt)
+        else:
+            # Marlin multi-hotend format. The TFT counts hotends by the
+            # consecutive "T0:", "T1:", ... keys in its first report and reads
+            # each heater by its key, so "T:" (active tool) is informational.
+            t, tt = self._heater(self._active_extruder())
+            parts = ['T:%.1f /%.1f' % (t, tt), 'B:%.1f /%.1f' % (b, bt)]
+            for i, name in enumerate(names):
+                parts.append('T%d:%.1f /%.1f' % ((i,) + self._heater(name)))
+            parts.append('@:0 B@:0')
+            body = ' '.join(parts)
         return ('ok %s\r\n' % body) if with_ok else ('%s\r\n' % body)
 
     def _position_report(self):
@@ -342,17 +497,22 @@ class TftBridge:
 
     def _print_info(self):
         now = self.reactor.monotonic()
-        state, filename = 'standby', ''
+        state, filename, layer = 'standby', '', None
         ps = self.printer.lookup_object('print_stats', None)
         if ps is not None:
             try:
                 st = ps.get_status(now)
                 state = st.get('state', 'standby')
                 filename = st.get('filename', '') or ''
+                # Filled by SET_PRINT_STATS_INFO (slicer layer-change gcode).
+                info = st.get('info') or {}
+                if info.get('current_layer') is not None:
+                    layer = (int(info['current_layer']),
+                             int(info.get('total_layer') or 0))
             except Exception:
                 pass
         pos = size = 0
-        vsd = self.printer.lookup_object('virtual_sdcard', None)
+        vsd = self._vsd()
         if vsd is not None:
             try:
                 vst = vsd.get_status(now)
@@ -360,42 +520,199 @@ class TftBridge:
                 size = int(vst.get('file_size', 0) or 0)
             except Exception:
                 pass
-        return state, filename, pos, size
+        return state, filename, pos, size, layer
 
     def _sd_report(self):
-        state, filename, pos, size = self._print_info()
+        state, filename, pos, size, layer = self._print_info()
         if state in ('printing', 'paused') and size > 0:
             return 'SD printing byte %d/%d\r\nok\r\n' % (pos, size)
         if state == 'complete':
             return 'Done printing file\r\nok\r\n'
         return 'Not SD printing\r\nok\r\n'
 
+    # ------------------------------------------------------------------ #
+    # Onboard SD browser: M20 (list) / M23 (select)
+    # ------------------------------------------------------------------ #
+    def _vsd(self):
+        return self.printer.lookup_object('virtual_sdcard', None)
+
+    def _gcode_files(self):
+        # All printable files under virtual_sdcard, newest first, as
+        # (relative path, size). Mirrors virtual_sdcard.get_file_list(), so
+        # every listed file can be opened by SDCARD_PRINT_FILE.
+        vsd = self._vsd()
+        top = getattr(vsd, 'sdcard_dirname', None) if vsd else None
+        if not top or not os.path.isdir(top):
+            return []
+        found = []
+        for root, dirs, names in os.walk(top, followlinks=True):
+            dirs[:] = [d for d in dirs if not d.startswith('.')]
+            for name in names:
+                if name.startswith('.'):
+                    continue
+                if name[name.rfind('.') + 1:] not in _GCODE_EXTS:
+                    continue
+                full = os.path.join(root, name)
+                rel = full[len(top) + 1:]
+                if (not rel.isascii()
+                        or any(c in _BAD_NAME_CHARS for c in rel)):
+                    continue
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                found.append((st.st_mtime, rel, st.st_size))
+        found.sort(key=lambda f: f[0], reverse=True)
+        return [(rel, size) for _, rel, size in found]
+
+    def _sd_file_list(self, text):
+        # Marlin format: "<path> <size>" per file, or "<path> <size> <long
+        # path>" for "M20 L". The TFT cuts the path at the first space
+        # (mygcodefs.c), so spaces are shown as '_' and mapped back on M23;
+        # with "M20 L" the real name is also sent as the long name.
+        long_names = any(t.upper() == 'L' for t in text.split()[1:])
+        head, tail = 'Begin file list\r\n', 'End file list\r\nok\r\n'
+        total = len(head) + len(tail)
+        lines, names = [], {}
+        for rel, size in self._gcode_files():
+            shown = rel.replace(' ', '_')
+            if shown.lower() in names:
+                continue  # an older file maps to the same shown name
+            if long_names:
+                line = '%s %d /%s\r\n' % (shown, size, rel)
+            else:
+                line = '%s %d\r\n' % (shown, size)
+            if total + len(line) > _M20_MAX_BYTES:
+                break  # newest files win; older ones stay printable via web UI
+            names[shown.lower()] = rel
+            lines.append(line)
+            total += len(line)
+        self.sd_names = names
+        return head + ''.join(lines) + tail
+
+    def _sd_select(self, text):
+        # Answered locally because Klipper's M23 does not search sub-folders.
+        # The TFT waits for "File opened" ... "File selected" (or "open
+        # failed") and reads the size after "Size:" (request_M23_M36).
+        req = text.split(' ', 1)[1].strip() if ' ' in text else ''
+        req = req.lstrip('/')
+        rel = self.sd_names.get(req.lower())
+        if rel is None:
+            # M23 without a preceding M20 (or the list changed): rescan.
+            for path, _ in self._gcode_files():
+                shown = path.replace(' ', '_')
+                if req.lower() in (shown.lower(), path.lower()):
+                    rel = path
+                    break
+        state = self._print_info()[0]
+        if rel is None or state in ('printing', 'paused'):
+            self.sd_selected = None
+            self._send('open failed, File: %s.\r\nok\r\n' % req)
+            return
+        try:
+            size = os.path.getsize(
+                os.path.join(self._vsd().sdcard_dirname, rel))
+        except OSError:
+            self.sd_selected = None
+            self._send('open failed, File: %s.\r\nok\r\n' % req)
+            return
+        self.sd_selected = rel
+        self._send('File opened: %s Size: %d\r\nFile selected\r\nok\r\n'
+                   % (req, size))
+
+    # ------------------------------------------------------------------ #
+    # Print state / host-action watcher
+    # ------------------------------------------------------------------ #
+    def _expect(self, state):
+        self.expect[state] = self.reactor.monotonic() + _EXPECT_TIMEOUT
+
+    def _was_expected(self, state, eventtime):
+        deadline = self.expect.pop(state, None)
+        return deadline is not None and eventtime <= deadline
+
     def _printwatch_event(self, eventtime):
-        # Detect host-initiated print start/end and notify the TFT so it
+        # Detect host-side print state changes and notify the TFT so it
         # enters/leaves its print screen. The TFT only starts polling M27
         # (progress) after it is told a print is active via "File opened:".
+        # Transitions the TFT asked for itself (its own M24/M25/M524) are not
+        # echoed back. Host action keywords are parsed by hostActionCommands()
+        # in Mainboard_AckHandler.c; ":pause" is used rather than ":paused",
+        # which on Marlin disables the TFT's Resume button.
         if self.tft is None:
             return self.reactor.NEVER
-        state, filename, pos, size = self._print_info()
+        state, filename, pos, size, layer = self._print_info()
         if state != self.print_state:
             prev = self.print_state
             self.print_state = state
-            if state == 'printing' and prev not in ('printing', 'paused'):
-                name = filename if filename else 'print.gcode'
-                self._send('File opened: %s Size: %d\r\n' % (name, size))
-                logging.info("TFTBridge: print start -> File opened: %s "
-                             "Size: %d", name, size)
+            own = self._was_expected(state, eventtime)
+            if state == 'printing' and prev == 'paused':
+                if not own and self.host_actions:
+                    self._send('//action:resume\r\n')
+                    logging.info("TFTBridge: host resume -> //action:resume")
+            elif state == 'printing' and prev != 'printing':
+                self.last_layer = None
+                if not own:
+                    name = filename if filename else 'print.gcode'
+                    self._send('File opened: %s Size: %d\r\n' % (name, size))
+                    logging.info("TFTBridge: print start -> File opened: %s "
+                                 "Size: %d", name, size)
+            elif state == 'paused' and prev == 'printing':
+                if not own and self.host_actions:
+                    self._send('//action:pause\r\n')
+                    logging.info("TFTBridge: host pause -> //action:pause")
             elif state == 'complete' and prev in ('printing', 'paused'):
                 self._send('Done printing file\r\n')
                 logging.info("TFTBridge: print complete -> Done printing file")
+            elif (state in ('cancelled', 'error')
+                  and prev in ('printing', 'paused')):
+                if not own and self.host_actions:
+                    self._send('//action:cancel\r\n')
+                    logging.info("TFTBridge: print %s -> //action:cancel",
+                                 state)
+        if self.host_actions:
+            self._push_live_status(state, layer)
         return eventtime + 1.
+
+    def _push_live_status(self, state, layer):
+        # Layer number: "Layer Left <cur>/<total>" is parsed by the TFT (also
+        # by the Dec 2022 V27 firmware) instead of being shown as a toast.
+        if state in ('printing', 'paused') and layer is not None:
+            if layer != self.last_layer:
+                self.last_layer = layer
+                self._send('//action:notification Layer Left %d/%d\r\n'
+                           % layer)
+        # Part fan: the TFT updates its fan display from lines starting with
+        # "M106 P<n> S<0-255>".
+        fan = self.printer.lookup_object('fan', None)
+        if fan is not None:
+            try:
+                speed = fan.get_status(self.reactor.monotonic())['speed']
+                pwm = int(round((speed or 0.) * 255.))
+            except Exception:
+                pwm = None
+            if pwm is not None and pwm != self.last_fan_pwm:
+                self.last_fan_pwm = pwm
+                self._send('M106 P0 S%d\r\n' % pwm)
+        # M117 messages (Klipper keeps them in display_status) -> TFT status
+        # line.
+        ds = self.printer.lookup_object('display_status', None)
+        if ds is not None:
+            try:
+                msg = ds.get_status(self.reactor.monotonic()).get('message')
+            except Exception:
+                msg = None
+            if msg != self.last_message:
+                self.last_message = msg
+                if msg:
+                    self._send('//action:notification %s\r\n' % msg)
 
     def _m115_report(self):
         caps = [
             'FIRMWARE_NAME:Marlin 2.1.2 (Klipper bridge) '
             'SOURCE_CODE_URL:github.com/bigtreetech/BIGTREETECH-TouchScreenFirmware '
-            'PROTOCOL_VERSION:1.0 MACHINE_TYPE:%s EXTRUDER_COUNT:1 '
-            'UUID:00000000-0000-0000-0000-000000000000' % self.machine_type,
+            'PROTOCOL_VERSION:1.0 MACHINE_TYPE:%s EXTRUDER_COUNT:%d '
+            'UUID:00000000-0000-0000-0000-000000000000'
+            % (self.machine_type, len(self._extruder_names())),
             'Cap:EEPROM:1',
             'Cap:AUTOREPORT_TEMP:1',
             'Cap:AUTOREPORT_SD_STATUS:0',
@@ -412,6 +729,15 @@ class TftBridge:
             'ok',
         ]
         return '\r\n'.join(caps) + '\r\n'
+
+    # ------------------------------------------------------------------ #
+    # Klipper commands
+    # ------------------------------------------------------------------ #
+    def cmd_M300(self, gcmd):
+        # The TFT plays "M300 S<Hz> P<ms>" lines on its buzzer (parseACK).
+        hz = gcmd.get_int('S', 260, minval=0)
+        ms = gcmd.get_int('P', 1000, minval=0)
+        self._send('M300 S%d P%d\r\n' % (hz, ms))
 
     # ------------------------------------------------------------------ #
     # Helpers
