@@ -36,6 +36,7 @@ _NOISE_RE = re.compile(r'^[^A-Za-z0-9/;]+')
 # unless the user defined a gcode_macro with the same name (then forwarded).
 _QUIET_CMDS = frozenset(('M92', 'M150', 'M211', 'M500', 'M501', 'M502',
                          'M503'))
+_TOOL_RE = re.compile(r'^T\d+$')
 
 # Same list (and case-sensitive match) as klippy/extras/virtual_sdcard.py:
 # a file with another extension could be listed but never opened by Klipper.
@@ -295,6 +296,12 @@ class TftBridge:
 
         # --- quietly acked: Klipper has no equivalent / no-op ---
         if cmd in _QUIET_CMDS and not self._has_handler(cmd):
+            self._send('ok\r\n')
+            return
+        # Tool select: the TFT sends "T0" before Extrude / Load-Unload / Tune
+        # extruder (heatSetTool() in Temperature.c). Klipper only knows T<n>
+        # when the user defined [gcode_macro T<n>] (multi-extruder setups).
+        if _TOOL_RE.match(cmd) and not self._has_handler(cmd):
             self._send('ok\r\n')
             return
 

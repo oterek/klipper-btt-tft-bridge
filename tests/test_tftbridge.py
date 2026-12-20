@@ -283,6 +283,13 @@ class TestCommands(BridgeTestCase):
         self.send('M150 R255')
         self.assertEqual(self.gcode.scripts, ['M150 R255'])
 
+    def test_tool_select_acked_unless_macro(self):
+        self.assertEqual(self.send('T0'), 'ok\r\n')
+        self.assertEqual(self.gcode.scripts, [])
+        self.gcode.ready_gcode_handlers['T1'] = lambda g: None
+        self.send('T1')
+        self.assertEqual(self.gcode.scripts, ['T1'])
+
     def test_noise_line_number_and_checksum(self):
         self.send('\x7f~N12 G28 X*55')
         self.assertEqual(self.gcode.scripts, ['G28 X'])

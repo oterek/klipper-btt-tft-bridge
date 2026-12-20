@@ -155,6 +155,7 @@ With `onboard_sd:1`, the TFT's **Onboard SD** menu shows the files from Klipper'
 | `M21` / `M22` | local `SD card ok` / ok |
 | `M92`, `M150`, `M211`, `M500`‑`M503` | quietly acked (no‑op) — forwarded instead if you defined a `[gcode_macro]` with that name |
 | `M290 Z<v>` | → `SET_GCODE_OFFSET Z_ADJUST=<v> MOVE=1` |
+| `T<n>` | quietly acked (the TFT sends `T0` before Extrude / Load‑Unload) — forwarded if you defined `[gcode_macro T<n>]` |
 | `G29` | → `BED_MESH_CALIBRATE` |
 | `M420 S1` / else | → `BED_MESH_PROFILE LOAD=default` / `BED_MESH_CLEAR` |
 | `M851 Z<v>` | → `SET_GCODE_OFFSET Z=<v> MOVE=0` |
