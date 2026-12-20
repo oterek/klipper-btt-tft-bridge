@@ -165,6 +165,14 @@ With `onboard_sd:1`, the TFT's **Onboard SD** menu shows the files from Klipper'
 
 ---
 
+## Troubleshooting
+
+- **TFT stays in "listening mode" after applying `config.ini`** — in the TFT's *Settings* menu toggle **Serial Always ON** (the Listen Mode icon) to ON; two‑way communication starts immediately. *(Thanks [@malawicarsten](https://github.com/malawicarsten), [#4](https://github.com/oterek/klipper-btt-tft-bridge/issues/4).)*
+- **TFT rejects `command_checksum` / nothing arrives from the TFT** — the TFT firmware is older than the `config.ini` you used. Flash a current BTT release and use the `config.ini` from that same release ([#3](https://github.com/oterek/klipper-btt-tft-bridge/issues/3)).
+- **After a Klipper restart or a TFT power‑cycle** — power‑cycle the TFT once more if it doesn't reconnect, so it repeats its `M115` handshake.
+
+---
+
 ## Known limitations
 
 - **Klipper host restart** (`systemctl restart klipper`, or saving the config in Mainsail) drops the serial for ~9 s, which is longer than the TFT's hard ~5 s ACK timeout → the TFT shows a modal `ACK timed out` that you must dismiss with **OK**. Restarting just the **printer/MCU** is fine (the klippy host process stays up, the bridge keeps the port). A fully restart‑proof version would run the bridge as a separate process holding the port independently of Klipper — contributions welcome.
