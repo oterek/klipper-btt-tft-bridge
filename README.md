@@ -161,7 +161,17 @@ With `onboard_sd:1`, the TFT's **Onboard SD** menu shows the files from Klipper'
 | `M851 Z<v>` | → `SET_GCODE_OFFSET Z=<v> MOVE=0` |
 | `M24` | paused → `RESUME`; file picked on the TFT → `SDCARD_PRINT_FILE`; else forwarded |
 | `M25` / `M524` | → `PAUSE` / `CANCEL_PRINT` |
+| `M980` / `M981` / `M982` | Wi-Fi status, scan and connect RPC (needs matching screen firmware, see below) |
 | everything else | `gcode.run_script(...)`, then one `ok`; long commands get `busy: processing` keepalives |
+
+### Wi-Fi provisioning (`M980`-`M982`)
+
+This optional RPC block relies on custom `//bridge:wifi_*` lines understood by the paired screen firmware fork. The bridge uses `nmcli` and `hostname -I`, so the host needs NetworkManager. The Klipper user also needs permission to change connections, for example membership in `netdev` plus a polkit rule for `org.freedesktop.NetworkManager`.
+
+- `M980` reports the current connection as `//bridge:wifi_status:<0|1>|<ip>|<ssid>` and also sends `M118 P0 IP:<ip>`. An Ethernet-only host reports `Ethernet` as the SSID.
+- `M981` scans up to 16 access points as `//bridge:wifi_ap:<signal>|<secured 0|1>|<ssid>`, followed by `//bridge:wifi_scan_done`.
+- `M982 S<hex ssid> P<hex password>` connects with `nmcli` and replies `//bridge:wifi_conn:<0|1>|<ip or error>`. The SSID and password are UTF-8 encoded as hex so spaces and special characters survive the serial line.
+- Errors from `nmcli` are reported as `//bridge:wifi_err:<message>`, and the bridge still ends the command with one `ok`.
 
 ---
 

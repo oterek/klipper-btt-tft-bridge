@@ -26,6 +26,8 @@ import logging
 import os
 import re
 import serial
+import subprocess
+import threading
 
 # Leading junk the TFT sometimes emits before a command (e.g. 0xFD bytes that
 # survive as stray punctuation after ASCII decoding). Idea from @ankurvivid's
@@ -57,6 +59,149 @@ _BAD_NAME_CHARS = frozenset('*;"\r\n')
 _EXPECT_TIMEOUT = 30.
 
 
+class WifiBridgeManager:
+    """Non-blocking Wi-Fi manager for M980-M982 RPC using nmcli."""
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self.reactor = bridge.reactor
+        self.busy = False
+        self.last_status = None
+
+    def handle_m980_status(self, send_ok=True):
+        if self.busy:
+            if send_ok:
+                self.bridge.send_line("ok")
+            return
+        self.busy = True
+        threading.Thread(target=self._status_worker, args=(send_ok,),
+                         daemon=True).start()
+
+    def _status_worker(self, send_ok=True):
+        lines = []
+        try:
+            out = subprocess.check_output(
+                ["nmcli", "-t", "-f", "ACTIVE,SSID", "dev", "wifi"],
+                text=True, timeout=5
+            )
+            ssid = ""
+            for row in out.splitlines():
+                if row.startswith("yes:"):
+                    ssid = row.split(":", 1)[1].replace("\\:", ":")
+                    break
+
+            ip_out = subprocess.check_output(
+                ["hostname", "-I"], text=True, timeout=3
+            ).strip()
+            ip_addr = ip_out.split()[0] if ip_out else "0.0.0.0"
+
+            if ip_addr and ip_addr != "0.0.0.0":
+                connected = "1"
+                if not ssid:
+                    ssid = "Ethernet"
+            else:
+                connected = "1" if ssid else "0"
+
+            status_line = f"//bridge:wifi_status:{connected}|{ip_addr}|{ssid}"
+            lines.append(status_line)
+            lines.append(f"M118 P0 IP:{ip_addr}")
+            self.last_status = status_line
+        except Exception:
+            lines.append("//bridge:wifi_status:0|0.0.0.0|")
+
+        self.reactor.register_async_callback(
+            lambda e: self._finish(lines, send_ok))
+
+    def handle_m981_scan(self):
+        if self.busy:
+            self.bridge.send_line("ok")
+            return
+        self.busy = True
+        self.bridge.start_busy_keepalive()
+        threading.Thread(target=self._scan_worker, daemon=True).start()
+
+    def _scan_worker(self):
+        lines = []
+        try:
+            cmd = [
+                "nmcli", "-t", "-f", "SIGNAL,SECURITY,SSID",
+                "dev", "wifi", "list", "--rescan", "yes"
+            ]
+            out = subprocess.check_output(cmd, text=True, timeout=12)
+            seen = set()
+            for row in out.splitlines():
+                parts = row.split(":", 2)
+                if len(parts) == 3:
+                    sig = parts[0].strip()
+                    sec = parts[1].strip()
+                    ssid = parts[2].replace("\\:", ":").strip()
+                    if ssid and ssid not in seen:
+                        seen.add(ssid)
+                        sec_flag = "1" if sec and sec != "--" else "0"
+                        lines.append(
+                            f"//bridge:wifi_ap:{sig}|{sec_flag}|{ssid}")
+                        if len(seen) >= 16:
+                            break
+        except Exception as exc:
+            lines.append(f"//bridge:wifi_err:{str(exc)[:32]}")
+        lines.append("//bridge:wifi_scan_done")
+        self.reactor.register_async_callback(lambda e: self._finish(lines))
+
+    def handle_m982_connect(self, params_str):
+        if self.busy:
+            self.bridge.send_line("ok")
+            return
+        hex_ssid = ""
+        hex_pass = ""
+        for token in params_str.split():
+            if token.upper().startswith("S"):
+                hex_ssid = token[1:]
+            elif token.upper().startswith("P"):
+                hex_pass = token[1:]
+        try:
+            ssid = bytes.fromhex(hex_ssid).decode("utf-8")
+            password = (bytes.fromhex(hex_pass).decode("utf-8")
+                        if hex_pass else "")
+        except Exception:
+            self.bridge.send_line("//bridge:wifi_conn:0|Invalid Hex")
+            self.bridge.send_line("ok")
+            return
+
+        self.busy = True
+        self.bridge.start_busy_keepalive()
+        threading.Thread(
+            target=self._connect_worker, args=(ssid, password), daemon=True
+        ).start()
+
+    def _connect_worker(self, ssid, password):
+        lines = []
+        try:
+            cmd = ["nmcli", "dev", "wifi", "connect", ssid]
+            if password:
+                cmd += ["password", password]
+            subprocess.check_output(cmd, stderr=subprocess.STDOUT,
+                                    text=True, timeout=25)
+            ip_out = subprocess.check_output(
+                ["hostname", "-I"], text=True, timeout=3).strip()
+            ip_addr = ip_out.split()[0] if ip_out else "Connected"
+            lines.append(f"//bridge:wifi_conn:1|{ip_addr}")
+        except subprocess.CalledProcessError as exc:
+            err_msg = (exc.output or "Connect failed").strip() \
+                .splitlines()[-1][:36]
+            lines.append(f"//bridge:wifi_conn:0|{err_msg}")
+        except Exception as exc:
+            lines.append(f"//bridge:wifi_conn:0|{str(exc)[:36]}")
+
+        self.reactor.register_async_callback(lambda e: self._finish(lines))
+
+    def _finish(self, lines, send_ok=True):
+        self.bridge.stop_busy_keepalive()
+        for line in lines:
+            self.bridge.send_line(line)
+        if send_ok:
+            self.bridge.send_line("ok")
+        self.busy = False
+
+
 class TftBridge:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -81,6 +226,7 @@ class TftBridge:
         self.host_actions = config.getboolean('host_actions', True)
 
         self.gcode = self.printer.lookup_object('gcode')
+        self.wifi_manager = WifiBridgeManager(self)
         # Optional M300 -> TFT buzzer. Off by default: many configs already
         # define [gcode_macro M300], and registering it twice is a config
         # error.
@@ -154,6 +300,7 @@ class TftBridge:
         self.reactor.update_timer(self.printwatch_timer,
                                   self.reactor.monotonic() + 1.)
         logging.info("TFTBridge: ready, listening on %s", self.tft_device)
+        self.wifi_manager.handle_m980_status(send_ok=False)
 
     def _handle_disconnect(self):
         self.reactor.update_timer(self.busy_timer, self.reactor.NEVER)
@@ -184,6 +331,17 @@ class TftBridge:
             logging.exception("TFTBridge: write failed")
             return
         logging.debug("TFTBridge ->TFT: %r", data)
+
+    def send_line(self, line):
+        self._send(line + '\r\n')
+
+    def start_busy_keepalive(self):
+        self.reactor.update_timer(
+            self.busy_timer,
+            self.reactor.monotonic() + self.busy_interval)
+
+    def stop_busy_keepalive(self):
+        self.reactor.update_timer(self.busy_timer, self.reactor.NEVER)
 
     def _relay_klipper_output(self, msg):
         # Relay Klipper-originated messages (//, !!, data lines) to the TFT
@@ -260,6 +418,7 @@ class TftBridge:
         if cmd == 'M115':
             logging.info("TFTBridge: M115 capabilities query from TFT")
             self._send(self._m115_report())
+            self.wifi_manager.handle_m980_status(send_ok=False)
             return
         if cmd == 'M155':
             self._set_autoreport(text)
@@ -273,6 +432,17 @@ class TftBridge:
                 # Query -> report current value (a bare M220/M221 forwarded to
                 # Klipper would reset the factor to 100%).
                 self._send(self._factor_report(cmd))
+            return
+
+        # --- Custom RPC block (M980-M982) ---
+        if cmd == 'M980':
+            self.wifi_manager.handle_m980_status()
+            return
+        if cmd == 'M981':
+            self.wifi_manager.handle_m981_scan()
+            return
+        if cmd == 'M982':
+            self.wifi_manager.handle_m982_connect(text)
             return
 
         # --- Onboard SD browser (Klipper's virtual_sdcard) ---

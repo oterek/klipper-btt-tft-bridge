@@ -10,6 +10,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 
 # tftbridge imports pyserial at module level; the tests never open a port.
 sys.modules.setdefault('serial', types.ModuleType('serial'))
@@ -38,6 +39,9 @@ class FakeReactor:
 
     def unregister_fd(self, handle):
         pass
+
+    def register_async_callback(self, cb):
+        cb(None)
 
 
 class FakeGcode:
@@ -370,6 +374,65 @@ class TestHostActionsDisabled(BridgeTestCase):
         self.printer.objects['fan'] = Status(speed=1.)
         out = self.tick('paused', current_layer=1, total_layer=2)
         self.assertEqual(out, '')
+
+
+class ImmediateThread:
+    def __init__(self, target=None, args=(), daemon=None):
+        self.target = target
+        self.args = args
+
+    def start(self):
+        self.target(*self.args)
+
+
+class TestWifiCommands(BridgeTestCase):
+    def fake_output(self, cmd, **kwargs):
+        self.commands.append(cmd)
+        if cmd[:2] == ['nmcli', '-t'] and 'list' in cmd:
+            return '80:WPA2:Home\\:Net\n42:--:Cafe\n'
+        if cmd[:2] == ['nmcli', '-t']:
+            return 'yes:HomeNet\n'
+        if cmd[0] == 'hostname':
+            return '10.0.0.2\n'
+        return ''
+
+    def setUp(self):
+        BridgeTestCase.setUp(self)
+        self.commands = []
+
+    def run_wifi(self, line):
+        with mock.patch.object(tftbridge.subprocess, 'check_output',
+                               side_effect=self.fake_output), \
+                mock.patch.object(tftbridge.threading, 'Thread',
+                                  ImmediateThread):
+            return self.send(line)
+
+    def test_m980_status(self):
+        out = self.run_wifi('M980')
+        self.assertIn('//bridge:wifi_status:1|10.0.0.2|HomeNet\r\n', out)
+        self.assertIn('M118 P0 IP:10.0.0.2\r\n', out)
+        self.assertTrue(out.endswith('ok\r\n'))
+
+    def test_m981_scan(self):
+        out = self.run_wifi('M981')
+        self.assertIn('//bridge:wifi_ap:80|1|Home:Net\r\n', out)
+        self.assertIn('//bridge:wifi_ap:42|0|Cafe\r\n', out)
+        self.assertIn('//bridge:wifi_scan_done\r\n', out)
+        self.assertTrue(out.endswith('ok\r\n'))
+
+    def test_m982_connect_and_invalid_hex(self):
+        out = self.run_wifi('M982 S%s P%s' % (
+            b'HomeNet'.hex(), b'secret'.hex()))
+        self.assertIn('//bridge:wifi_conn:1|10.0.0.2\r\n', out)
+        self.assertTrue(out.endswith('ok\r\n'))
+        connect = [c for c in self.commands
+                   if c[:3] == ['nmcli', 'dev', 'wifi']][-1]
+        self.assertEqual(connect,
+                         ['nmcli', 'dev', 'wifi', 'connect', 'HomeNet',
+                          'password', 'secret'])
+        out = self.run_wifi('M982 Szzz')
+        self.assertIn('//bridge:wifi_conn:0|Invalid Hex\r\n', out)
+        self.assertTrue(out.endswith('ok\r\n'))
 
 
 class TestM300(BridgeTestCase):
