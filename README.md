@@ -161,7 +161,15 @@ With `onboard_sd:1`, the TFT's **Onboard SD** menu shows the files from Klipper'
 | `M851 Z<v>` | → `SET_GCODE_OFFSET Z=<v> MOVE=0` |
 | `M24` | paused → `RESUME`; file picked on the TFT → `SDCARD_PRINT_FILE`; else forwarded |
 | `M25` / `M524` | → `PAUSE` / `CANCEL_PRINT` |
+| `M985` / `M986` | macro list and current tuning values RPC (needs matching screen firmware, see below) |
 | everything else | `gcode.run_script(...)`, then one `ok`; long commands get `busy: processing` keepalives |
+
+### Klipper macros and tuning (`M985`-`M986`)
+
+These optional RPC commands rely on custom `//bridge:macro`, `//bridge:macro_done` and `//bridge:klipper_params` lines understood by the paired screen firmware fork.
+
+- `M985` lists every public `[gcode_macro]` section (names starting with `_` are skipped), sorted as `//bridge:macro:<name>`, then `//bridge:macro_done` and one `ok`. The TFT can show the list as a scrollable menu instead of hard coded Marlin buttons.
+- `M986` reports the current pressure advance, maximum acceleration, square corner velocity and probe Z offset as `//bridge:klipper_params:PA=<v>|ACCEL=<v>|SCV=<v>|ZOFF=<v>`, followed by one `ok`, so the TFT can show current values before sending tuning commands.
 
 ---
 
