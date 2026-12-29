@@ -5,11 +5,13 @@ Run from the repository root:  python3 -m unittest discover -s tests -v
 No Klipper, printer or pyserial needed.
 """
 import os
+import struct
 import sys
 import tempfile
 import time
 import types
 import unittest
+import zlib
 
 # tftbridge imports pyserial at module level; the tests never open a port.
 sys.modules.setdefault('serial', types.ModuleType('serial'))
@@ -370,6 +372,57 @@ class TestHostActionsDisabled(BridgeTestCase):
         self.printer.objects['fan'] = Status(speed=1.)
         out = self.tick('paused', current_layer=1, total_layer=2)
         self.assertEqual(out, '')
+
+
+class TestThumbnails(BridgeTestCase):
+    @staticmethod
+    def make_png(rgb=(255, 0, 0), w=2, h=2):
+        raw = b''.join(b'\x00' + bytes(rgb) * w for _ in range(h))
+
+        def chunk(tag, data):
+            return (struct.pack('>I', len(data)) + tag + data
+                    + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff))
+
+        return (b'\x89PNG\r\n\x1a\n'
+                + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+                + chunk(b'IDAT', zlib.compress(raw))
+                + chunk(b'IEND', b''))
+
+    def test_render_rgb565(self):
+        lines = tftbridge.render_70x70_rgb565(
+            1, 1, 2, [bytearray(b'\xff\x00\x00')])
+        self.assertEqual(len(lines), 71)
+        self.assertEqual(lines[0], '00460046')
+        self.assertEqual(lines[1], 'F800' * 70)
+
+    def test_m987_streams_cached_thumbnail_with_slot(self):
+        self.make_file('part.gcode')
+        thumbs = os.path.join(self.tmp.name, '.thumbs')
+        os.makedirs(thumbs)
+        with open(os.path.join(thumbs, 'part-300x300.png'), 'wb') as f:
+            f.write(self.make_png())
+        out = self.send('M987 S%s P7' % b'part.gcode'.hex())
+        self.assertTrue(out.startswith(
+            '//bridge:thumb:00460046\r\n//bridge:thumb:F800'))
+        self.assertEqual(out.count('//bridge:thumb:'), 71)
+        self.assertTrue(out.endswith(
+            '//bridge:thumb_done:7\r\nok\r\n'))
+
+    def test_m987_resolves_shown_filename_from_m20(self):
+        self.make_file('sub/My Part.gcode')
+        thumbs = os.path.join(self.tmp.name, 'sub', '.thumbs')
+        os.makedirs(thumbs)
+        with open(os.path.join(thumbs, 'My Part-300x300.png'), 'wb') as f:
+            f.write(self.make_png(rgb=(0, 255, 0)))
+        self.send('M20')
+        out = self.send('M987 S%s' % b'sub/My_Part.gcode'.hex())
+        self.assertEqual(out.count('//bridge:thumb:'), 71)
+        self.assertIn('//bridge:thumb:07E0', out)
+        self.assertTrue(out.endswith('//bridge:thumb_done\r\nok\r\n'))
+
+    def test_m987_missing_file_still_acks(self):
+        out = self.send('M987 S%s' % b'../outside.gcode'.hex())
+        self.assertEqual(out, '//bridge:thumb_done\r\nok\r\n')
 
 
 class TestM300(BridgeTestCase):
