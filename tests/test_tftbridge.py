@@ -372,6 +372,37 @@ class TestHostActionsDisabled(BridgeTestCase):
         self.assertEqual(out, '')
 
 
+class TestIntrospectionCommands(BridgeTestCase):
+    def test_m985_public_macros_only(self):
+        self.printer.lookup_objects = lambda prefix: [
+            ('gcode_macro PRINT_START', object()),
+            ('gcode_macro _HIDDEN', object()),
+            ('gcode_macro PAUSE', object()),
+        ]
+        out = self.send('M985')
+        self.assertEqual(
+            out,
+            '//bridge:macro:PAUSE\r\n'
+            '//bridge:macro:PRINT_START\r\n'
+            '//bridge:macro_done\r\n'
+            'ok\r\n')
+
+    def test_m986_current_params(self):
+        self.printer.objects['extruder'] = Status(
+            temperature=210., target=210., pressure_advance=0.05)
+        self.printer.objects['toolhead'] = Status(
+            extruder='extruder', max_accel=3000, square_corner_velocity=5.)
+        self.printer.objects['gcode_move'] = Status(
+            gcode_position=[0., 0., 0., 0.], speed_factor=1.,
+            extrude_factor=1., homing_origin=[0., 0., -0.1, 0.])
+        out = self.send('M986')
+        self.assertEqual(
+            out,
+            '//bridge:klipper_params:PA=0.0500|ACCEL=3000|'
+            'SCV=5.00|ZOFF=-0.100\r\n'
+            'ok\r\n')
+
+
 class TestM300(BridgeTestCase):
     def test_not_registered_by_default(self):
         self.assertNotIn('M300', self.gcode.ready_gcode_handlers)

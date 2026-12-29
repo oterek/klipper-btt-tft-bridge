@@ -185,6 +185,9 @@ class TftBridge:
             return
         logging.debug("TFTBridge ->TFT: %r", data)
 
+    def send_line(self, line):
+        self._send(line + '\r\n')
+
     def _relay_klipper_output(self, msg):
         # Relay Klipper-originated messages (//, !!, data lines) to the TFT
         # terminal. Drop bare "ok" lines: this bridge emits exactly one ok per
@@ -275,6 +278,14 @@ class TftBridge:
                 self._send(self._factor_report(cmd))
             return
 
+        # --- Custom RPC block (M985-M986) ---
+        if cmd == 'M985':
+            self._handle_m985_macros()
+            return
+        if cmd == 'M986':
+            self._handle_m986_params()
+            return
+
         # --- Onboard SD browser (Klipper's virtual_sdcard) ---
         if cmd == 'M21':
             # The TFT mounts "onboard SD" before listing it; it waits for
@@ -361,6 +372,55 @@ class TftBridge:
         # A user [gcode_macro] with this name takes precedence over the
         # built-in no-op.
         return cmd in getattr(self.gcode, 'ready_gcode_handlers', {})
+
+    def _handle_m985_macros(self):
+        macros = []
+        try:
+            for name, _ in self.printer.lookup_objects("gcode_macro"):
+                parts = name.split()
+                if len(parts) > 1 and not parts[1].startswith("_"):
+                    macros.append(parts[1])
+            macros.sort()
+        except Exception:
+            pass
+        for m in macros:
+            self.send_line(f"//bridge:macro:{m}")
+        self.send_line("//bridge:macro_done")
+        self.send_line("ok")
+
+    def _handle_m986_params(self):
+        now = self.reactor.monotonic()
+        pa = 0.0
+        accel = 0
+        scv = 0.0
+        zoff = 0.0
+        try:
+            ext = self.printer.lookup_object('extruder', None)
+            if ext is not None:
+                pa = float(ext.get_status(now).get(
+                    'pressure_advance', 0.0) or 0.0)
+        except Exception:
+            pass
+        try:
+            th = self.printer.lookup_object('toolhead', None)
+            if th is not None:
+                st = th.get_status(now)
+                accel = int(st.get('max_accel', 0) or 0)
+                scv = float(st.get('square_corner_velocity', 0.0) or 0.0)
+        except Exception:
+            pass
+        try:
+            gm = self.printer.lookup_object('gcode_move', None)
+            if gm is not None:
+                st = gm.get_status(now)
+                ho = st.get('homing_origin', [0., 0., 0., 0.])
+                zoff = float(ho[2] if len(ho) > 2 else 0.0)
+        except Exception:
+            pass
+        self.send_line(
+            f"//bridge:klipper_params:PA={pa:.4f}|ACCEL={accel}|"
+            f"SCV={scv:.2f}|ZOFF={zoff:.3f}")
+        self.send_line("ok")
 
     # ------------------------------------------------------------------ #
     # Serialized command pump
