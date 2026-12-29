@@ -32,11 +32,20 @@ import serial
 # V2 proposal (issue #6).
 _NOISE_RE = re.compile(r'^[^A-Za-z0-9/;]+')
 
-# Marlin commands Klipper has no equivalent for: acked locally as a no-op,
-# unless the user defined a gcode_macro with the same name (then forwarded).
-_QUIET_CMDS = frozenset(('M92', 'M150', 'M211', 'M500', 'M501', 'M502',
-                         'M503'))
+# Marlin settings/query commands the TFT sends from its menus that Klipper has
+# no equivalent for. Acked quietly instead of showing an "Unknown command"
+# error toast on the screen, unless the user defined a gcode_macro with the
+# same name (then forwarded).
+_QUIET_CMDS = frozenset(
+    'M22 M33 M36 M43 M92 M98 M125 M141 M150 M154 M200 M201 M203 M206 M208 '
+    'M209 M211 M218 M291 M292 M300 M301 M304 M306 M355 M376 M408 M409 '
+    'M501 M502 M503 M552 M564 M569 M593 M665 M666 M710 M876 M906 M913 '
+    'M914 M928'.split())
 _TOOL_RE = re.compile(r'^T\d+$')
+
+# M280 P0 S<angle> servo angles the TFT BLTouch menu uses -> BLTOUCH_DEBUG.
+BLTOUCH_ANGLES = {10: 'pin_down', 60: 'touch_mode', 90: 'pin_up',
+                  120: 'reset', 130: 'self_test'}
 
 # Same list (and case-sensitive match) as klippy/extras/virtual_sdcard.py:
 # a file with another extension could be listed but never opened by Klipper.
@@ -316,6 +325,8 @@ class TftBridge:
 
     def _translate(self, cmd, text):
         # Returns (script, tag) or None. An empty script just acks.
+        if cmd == 'M999':
+            return ('FIRMWARE_RESTART', None)
         if cmd == 'G29':
             return ('BED_MESH_CALIBRATE', None)
         if cmd == 'M420':
@@ -355,6 +366,71 @@ class TftBridge:
         if cmd == 'M524':
             self._expect('cancelled')
             return ('CANCEL_PRINT', None)
+        if cmd == 'M280':
+            # BLTouch menu. Other servos have no Klipper equivalent.
+            angle = self._param(text, 'S')
+            action = BLTOUCH_ANGLES.get(angle) if angle is not None else None
+            if self._param(text, 'P') == 0. and action:
+                return ('BLTOUCH_DEBUG COMMAND=%s' % action, None)
+            return ('', None)
+        if cmd == 'M401':
+            # Plain M401 deploys; "M401 H"/"M401 S" are BLTouch HS-mode
+            # queries/settings Klipper does not have.
+            if len(text.split()) > 1:
+                return ('', None)
+            return ('BLTOUCH_DEBUG COMMAND=pin_down', None)
+        if cmd == 'M402':
+            return ('BLTOUCH_DEBUG COMMAND=pin_up', None)
+        if cmd == 'M48':
+            return ('PROBE_ACCURACY', None)
+        if cmd == 'M303':
+            # PID autotune from the Tune menu: E<heater> (-1 = bed) S<target>.
+            target = self._param(text, 'S')
+            if target is None:
+                return ('', None)
+            heater = 'heater_bed' if self._param(text, 'E') == -1. \
+                else 'extruder'
+            return ('PID_CALIBRATE HEATER=%s TARGET=%d' % (heater, target),
+                    None)
+        if cmd == 'M900':
+            k = self._param(text, 'K')
+            if k is None:
+                return ('', None)
+            return ('SET_PRESSURE_ADVANCE ADVANCE=%.4f' % k, None)
+        if cmd == 'M204':
+            # Acceleration
+            accel = self._param(text, 'P')
+            if accel is None:
+                accel = self._param(text, 'S')
+            if accel is None:
+                accel = self._param(text, 'T')
+            if accel is not None:
+                return ('SET_VELOCITY_LIMIT ACCEL=%d' % int(accel), None)
+            return ('', None)
+        if cmd == 'M205':
+            # Jerk / Square Corner Velocity
+            x = self._param(text, 'X')
+            if x is not None:
+                return ('SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY=%.2f' % x,
+                        None)
+            return ('', None)
+        if cmd == 'M207':
+            # Firmware Retraction
+            s = self._param(text, 'S')
+            f = self._param(text, 'F')
+            z = self._param(text, 'Z')
+            parts = []
+            if s is not None:
+                parts.append('RETRACT_LENGTH=%.2f' % s)
+            if f is not None:
+                parts.append('RETRACT_SPEED=%.2f' % (f / 60.))
+            if z is not None:
+                parts.append('Z_HOP=%.2f' % z)
+            if parts:
+                return ('SET_RETRACTION ' + ' '.join(parts), None)
+            return ('', None)
+        if cmd == 'M500':
+            return ('SAVE_CONFIG', None)
         return None
 
     def _has_handler(self, cmd):
