@@ -10,6 +10,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 
 # tftbridge imports pyserial at module level; the tests never open a port.
 sys.modules.setdefault('serial', types.ModuleType('serial'))
@@ -23,6 +24,7 @@ class FakeReactor:
 
     def __init__(self):
         self.now = 1000.
+        self.timer_updates = []
 
     def monotonic(self):
         return self.now
@@ -31,7 +33,7 @@ class FakeReactor:
         return cb
 
     def update_timer(self, timer, when):
-        pass
+        self.timer_updates.append((timer, when))
 
     def register_fd(self, fd, cb):
         return object()
@@ -123,12 +125,19 @@ class FakeConfig:
 class FakeSerial:
     def __init__(self):
         self.out = b''
+        self.closed = False
 
     def write(self, data):
         self.out += data
 
     def flush(self):
         pass
+
+    def fileno(self):
+        return 5
+
+    def close(self):
+        self.closed = True
 
 
 # ---------------------------------------------------------------- tests ---
@@ -383,6 +392,42 @@ class TestM300(BridgeTestCase):
             get_int=lambda k, d, minval=None: {'S': 1000, 'P': 200}[k])
         self.gcode.ready_gcode_handlers['M300'](gcmd)
         self.assertEqual(self.bridge.tft.out, b'M300 S1000 P200\r\n')
+
+
+class TestSerialReconnect(BridgeTestCase):
+    def test_failed_open_retries(self):
+        self.bridge.tft = None
+        with mock.patch.object(tftbridge.serial, 'Serial',
+                               side_effect=OSError('no port'), create=True):
+            self.bridge._open_tft()
+        self.assertIsNone(self.bridge.tft)
+        self.assertEqual(self.reactor.timer_updates[-1],
+                         (self.bridge.reconnect_timer, 1005.))
+        with mock.patch.object(tftbridge.serial, 'Serial',
+                               side_effect=OSError('no port'), create=True):
+            self.assertEqual(self.bridge._reconnect_event(1000.), 1005.)
+
+    def test_successful_open_stops_retry(self):
+        self.bridge.tft = None
+        ser = FakeSerial()
+        with mock.patch.object(tftbridge.serial, 'Serial',
+                               return_value=ser, create=True):
+            self.assertEqual(self.bridge._reconnect_event(1000.),
+                             self.reactor.NEVER)
+        self.assertIs(self.bridge.tft, ser)
+
+    def test_read_failure_closes_and_reconnects(self):
+        class BrokenSerial(FakeSerial):
+            def read(self, n):
+                raise OSError('unplugged')
+
+        ser = BrokenSerial()
+        self.bridge.tft = ser
+        self.bridge._tft_readable(1000.)
+        self.assertTrue(ser.closed)
+        self.assertIsNone(self.bridge.tft)
+        self.assertEqual(self.reactor.timer_updates[-1],
+                         (self.bridge.reconnect_timer, 1001.))
 
 
 if __name__ == '__main__':
