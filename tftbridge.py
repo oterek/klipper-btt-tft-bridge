@@ -127,6 +127,7 @@ class TftBridge:
         self.last_layer = None
         self.last_fan_pwm = None
         self.last_message = None
+        self.progress_sent = None
         # print_stats state -> deadline, for transitions the TFT asked for.
         self.expect = {}
 
@@ -658,6 +659,7 @@ class TftBridge:
                     logging.info("TFTBridge: host resume -> //action:resume")
             elif state == 'printing' and prev != 'printing':
                 self.last_layer = None
+                self.progress_sent = None
                 if not own:
                     name = filename if filename else 'print.gcode'
                     self._send('File opened: %s Size: %d\r\n' % (name, size))
@@ -673,12 +675,38 @@ class TftBridge:
             elif (state in ('cancelled', 'error')
                   and prev in ('printing', 'paused')):
                 if not own and self.host_actions:
-                    self._send('//action:cancel\r\n')
+                    self._send('//action:cancel\r\nNot SD printing\r\n')
                     logging.info("TFTBridge: print %s -> //action:cancel",
                                  state)
         if self.host_actions:
             self._push_live_status(state, layer)
+            self._report_progress(state, pos, size)
         return eventtime + 1.
+
+    def _report_progress(self, state, pos, size):
+        # Same host actions the BTT slicer post processor emits via M118.
+        # They fill the TFT's "time left" and "data left" tiles.
+        if state != 'printing' or size <= 0:
+            self.progress_sent = None
+            return
+        pct = int(100. * pos / size)
+        # shortcut: time left is linear in file position, so it is rough on
+        # prints with a slow start (first layers); upgrade to slicer M73 R.
+        ps = self.printer.lookup_object('print_stats', None)
+        try:
+            elapsed = ps.get_status(self.reactor.monotonic())['print_duration']
+        except Exception:
+            return
+        if pct < 1 or pos <= 0:
+            return
+        left = int(elapsed * (size - pos) / pos)
+        key = (pct, left // 60)
+        if key == self.progress_sent:
+            return
+        self.progress_sent = key
+        self._send('//action:notification Data Left %d/100\r\n'
+                   '//action:notification Time Left %02dh%02dm%02ds\r\n'
+                   % (pct, left // 3600, left // 60 % 60, left % 60))
 
     def _push_live_status(self, state, layer):
         # Layer number: "Layer Left <cur>/<total>" is parsed by the TFT (also

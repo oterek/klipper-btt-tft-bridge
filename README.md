@@ -37,6 +37,7 @@ This module is a **Marlin‑compatibility layer** that runs *inside* Klippy and 
 - **Host print progress** — detects a print start from `print_stats`, tells the TFT (`File opened: …`), which makes the TFT open its print screen and poll `M27` (answered with live `SD printing byte X/Y`).
 - **Onboard SD browser** — the TFT's *Onboard SD* menu lists Klipper's `virtual_sdcard` files (newest first, sub‑folders included) and can start them. See [Printing from the TFT](#printing-from-the-tft).
 - **Host → TFT live updates** — pause / resume / cancel done in Mainsail/Fluidd are mirrored on the TFT (`//action:pause|resume|cancel`), plus layer number (`Layer Left X/Y`, needs `SET_PRINT_STATS_INFO` from the slicer), part‑fan speed (`M106 P0 S…`) and `M117` messages. Changes the TFT asked for itself are not echoed back.
+- **Time left and data left** — while printing, the bridge sends `//action:notification Data Left …` and `Time Left …`, so those tiles fill without editing the gcode. The estimate is linear in file position, so it is rough early in a print.
 - **Multi‑extruder** temperature reports (`T0:`/`T1:`…) — auto‑detected from `[extruder1]` etc.; single‑extruder output is unchanged.
 - **Marlin → Klipper translations**: `G29`→`BED_MESH_CALIBRATE`, `M420 S1`→`BED_MESH_PROFILE LOAD=default` / else `BED_MESH_CLEAR`, `M851 Z`→`SET_GCODE_OFFSET`, `M290 Z` (babystep)→`SET_GCODE_OFFSET Z_ADJUST=… MOVE=1`, `M24`/`M25`/`M524`→`RESUME`/`PAUSE`/`CANCEL_PRINT`.
 - **Optional `M300`** → plays tones on the TFT buzzer (`enable_m300: True`).

@@ -331,7 +331,22 @@ class TestHostActions(BridgeTestCase):
     def test_host_pause_resume_cancel(self):
         self.assertIn('//action:pause\r\n', self.tick('paused'))
         self.assertIn('//action:resume\r\n', self.tick('printing'))
-        self.assertIn('//action:cancel\r\n', self.tick('cancelled'))
+        out = self.tick('cancelled')
+        self.assertIn('//action:cancel\r\n', out)
+        self.assertIn('Not SD printing\r\n', out)
+
+    def test_progress_notifications(self):
+        self.reactor.now = 600.
+        self.ps.st['print_duration'] = 600.
+        self.printer.objects['virtual_sdcard'].st.update(
+            file_position=50, file_size=100)
+        out = self.tick('printing')
+        self.assertIn('//action:notification Data Left 50/100\r\n', out)
+        self.assertIn('//action:notification Time Left 00h10m00s\r\n', out)
+        self.assertNotIn('Data Left', self.tick())
+        out = self.tick('paused')
+        self.assertNotIn('Data Left', out)
+        self.assertIsNone(self.bridge.progress_sent)
 
     def test_tft_initiated_pause_not_echoed(self):
         self.send('M25')
