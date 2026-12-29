@@ -39,6 +39,7 @@ This module is a **Marlin‑compatibility layer** that runs *inside* Klippy and 
 - **Host → TFT live updates** — pause / resume / cancel done in Mainsail/Fluidd are mirrored on the TFT (`//action:pause|resume|cancel`), plus layer number (`Layer Left X/Y`, needs `SET_PRINT_STATS_INFO` from the slicer), part‑fan speed (`M106 P0 S…`) and `M117` messages. Changes the TFT asked for itself are not echoed back.
 - **Multi‑extruder** temperature reports (`T0:`/`T1:`…) — auto‑detected from `[extruder1]` etc.; single‑extruder output is unchanged.
 - **Marlin → Klipper translations**: `G29`→`BED_MESH_CALIBRATE`, `M420 S1`→`BED_MESH_PROFILE LOAD=default` / else `BED_MESH_CLEAR`, `M851 Z`→`SET_GCODE_OFFSET`, `M290 Z` (babystep)→`SET_GCODE_OFFSET Z_ADJUST=… MOVE=1`, `M24`/`M25`/`M524`→`RESUME`/`PAUSE`/`CANCEL_PRINT`.
+- **TFT menu commands**: BLTouch (`M280 P0`, `M401`, `M402`), probe accuracy (`M48`), PID autotune (`M303`), pressure advance (`M900`), acceleration (`M204`), square corner velocity (`M205`), firmware retraction (`M207`), `M500` (saves config) and `M999` (recovers from an MCU shutdown) are translated to Klipper commands. Unsupported settings and queries are acked quietly.
 - **Optional `M300`** → plays tones on the TFT buzzer (`enable_m300: True`).
 - **Garbage‑byte tolerant** — the TFT occasionally injects junk bytes (e.g. `0xFD`) before a command; the bridge decodes with `errors='ignore'` and never forwards raw junk into Klipper (a naive bridge crashes on the UTF‑8 decode here).
 
@@ -153,8 +154,17 @@ With `onboard_sd:1`, the TFT's **Onboard SD** menu shows the files from Klipper'
 | `M155 S<n>` | starts/stops local temperature auto‑report |
 | `M20` / `M23` | local file list / file selection (see above) |
 | `M21` / `M22` | local `SD card ok` / ok |
-| `M92`, `M150`, `M211`, `M500`‑`M503` | quietly acked (no‑op) — forwarded instead if you defined a `[gcode_macro]` with that name |
+| `M92`, `M150`, `M211`, `M501`‑`M503` | quietly acked (no‑op) — forwarded instead if you defined a `[gcode_macro]` with that name |
 | `M290 Z<v>` | → `SET_GCODE_OFFSET Z_ADJUST=<v> MOVE=1` |
+| `M280 P0 S<angle>`, `M401`, `M402` | → `BLTOUCH_DEBUG COMMAND=<action>` |
+| `M48` | → `PROBE_ACCURACY` |
+| `M303 E<heater> S<target>` | → `PID_CALIBRATE HEATER=heater_bed\|extruder TARGET=<target>` |
+| `M900 K<v>` | → `SET_PRESSURE_ADVANCE ADVANCE=<v>` |
+| `M204 P/S/T<v>` | → `SET_VELOCITY_LIMIT ACCEL=<v>` |
+| `M205 X<v>` | → `SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY=<v>` |
+| `M207 S<v> F<v> Z<v>` | → `SET_RETRACTION RETRACT_LENGTH=<v> RETRACT_SPEED=<mm/s> Z_HOP=<v>` |
+| `M500` | → `SAVE_CONFIG` |
+| `M999` | → `FIRMWARE_RESTART` |
 | `T<n>` | quietly acked (the TFT sends `T0` before Extrude / Load‑Unload) — forwarded if you defined `[gcode_macro T<n>]` |
 | `G29` | → `BED_MESH_CALIBRATE` |
 | `M420 S1` / else | → `BED_MESH_PROFILE LOAD=default` / `BED_MESH_CLEAR` |
@@ -162,6 +172,8 @@ With `onboard_sd:1`, the TFT's **Onboard SD** menu shows the files from Klipper'
 | `M24` | paused → `RESUME`; file picked on the TFT → `SDCARD_PRINT_FILE`; else forwarded |
 | `M25` / `M524` | → `PAUSE` / `CANCEL_PRINT` |
 | everything else | `gcode.run_script(...)`, then one `ok`; long commands get `busy: processing` keepalives |
+
+The `examples/macros.cfg.example` file defines `M81` (power off) and `M600` (filament change) for TFT commands Klipper does not provide.
 
 ---
 

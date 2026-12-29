@@ -276,6 +276,38 @@ class TestCommands(BridgeTestCase):
                          ['SET_GCODE_OFFSET Z_ADJUST=0.050 MOVE=1'])
         self.assertEqual(len(self.oks(out)), 2)
 
+    def test_menu_command_translations(self):
+        cases = [
+            ('M999', 'FIRMWARE_RESTART'),
+            ('M280 P0 S10', 'BLTOUCH_DEBUG COMMAND=pin_down'),
+            ('M280 P0 S90', 'BLTOUCH_DEBUG COMMAND=pin_up'),
+            ('M401', 'BLTOUCH_DEBUG COMMAND=pin_down'),
+            ('M402', 'BLTOUCH_DEBUG COMMAND=pin_up'),
+            ('M48', 'PROBE_ACCURACY'),
+            ('M303 E-1 S60 C8', 'PID_CALIBRATE HEATER=heater_bed TARGET=60'),
+            ('M303 E0 S200', 'PID_CALIBRATE HEATER=extruder TARGET=200'),
+            ('M900 K0.05', 'SET_PRESSURE_ADVANCE ADVANCE=0.0500'),
+            ('M204 P1500', 'SET_VELOCITY_LIMIT ACCEL=1500'),
+            ('M204 S2000', 'SET_VELOCITY_LIMIT ACCEL=2000'),
+            ('M205 X8', 'SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY=8.00'),
+            ('M207 S0.8 F1800 Z0.2',
+             'SET_RETRACTION RETRACT_LENGTH=0.80 RETRACT_SPEED=30.00 '
+             'Z_HOP=0.20'),
+            ('M500', 'SAVE_CONFIG'),
+        ]
+        for line, want in cases:
+            self.gcode.scripts[:] = []
+            out = self.send(line)
+            self.assertEqual(self.gcode.scripts, [want], line)
+            self.assertEqual(self.oks(out), ['ok'], line)
+
+    def test_unsupported_menu_commands_acked_quietly(self):
+        for line in ('M203 X300', 'M205', 'M207', 'M280 P1 S90',
+                     'M401 H', 'M303 E0'):
+            out = self.send(line)
+            self.assertEqual(self.gcode.scripts, [], line)
+            self.assertEqual(out, 'ok\r\n', line)
+
     def test_quiet_command_unless_user_macro(self):
         self.assertEqual(self.send('M150 R255'), 'ok\r\n')
         self.assertEqual(self.gcode.scripts, [])
