@@ -59,6 +59,8 @@ The TFT is **not** wired to the mainboard's TFT port. It's a plain serial device
 
 ## Install
 
+Quick way is to clone this repo on the Pi and run `./install.sh [klipper_dir]`. The script symlinks the module into Klipper and adds the git exclude below, so `git pull` updates it. If you prefer a plain copy, follow these steps.
+
 ### 1. Klipper module
 Copy `tftbridge.py` to your Klipper extras folder:
 ```bash
@@ -196,6 +198,23 @@ Offline tests against a minimal fake of the Klipper API (no printer needed):
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+---
+
+## Updates from Mainsail and Fluidd
+
+Clone the repo, run `./install.sh`, then add this to `moonraker.conf` so the update manager shows it in the web UI and restarts Klipper after an update.
+
+```ini
+[update_manager klipper-btt-tft-bridge]
+type: git_repo
+path: ~/klipper-btt-tft-bridge
+origin: https://github.com/oterek/klipper-btt-tft-bridge.git
+primary_branch: main
+managed_services: klipper
+```
+
+With two Klipper instances sharing one clone, add it to one Moonraker only and use the matching `klipper-<name>` service in `managed_services`.
 
 ---
 
