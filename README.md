@@ -170,6 +170,7 @@ With `onboard_sd:1`, the TFT's **Onboard SD** menu shows the files from Klipper'
 - **TFT stays in "listening mode" after applying `config.ini`** — in the TFT's *Settings* menu toggle **Serial Always ON** (the Listen Mode icon) to ON; two‑way communication starts immediately. *(Thanks [@malawicarsten](https://github.com/malawicarsten), [#4](https://github.com/oterek/klipper-btt-tft-bridge/issues/4).)*
 - **TFT rejects `command_checksum` / nothing arrives from the TFT** — the TFT firmware is older than the `config.ini` you used. Flash a current BTT release and use the `config.ini` from that same release ([#3](https://github.com/oterek/klipper-btt-tft-bridge/issues/3)).
 - **After a Klipper restart or a TFT power‑cycle** — power‑cycle the TFT once more if it doesn't reconnect, so it repeats its `M115` handshake.
+- **USB serial adapter not found at startup** - the bridge retries opening the port every 5 s and also reconnects after a read error.
 
 ---
 
