@@ -161,7 +161,14 @@ With `onboard_sd:1`, the TFT's **Onboard SD** menu shows the files from Klipper'
 | `M851 Z<v>` | → `SET_GCODE_OFFSET Z=<v> MOVE=0` |
 | `M24` | paused → `RESUME`; file picked on the TFT → `SDCARD_PRINT_FILE`; else forwarded |
 | `M25` / `M524` | → `PAUSE` / `CANCEL_PRINT` |
+| `M987` | streams a 70x70 preview as `//bridge:thumb` lines (needs matching screen firmware, see below) |
 | everything else | `gcode.run_script(...)`, then one `ok`; long commands get `busy: processing` keepalives |
+
+### G-code thumbnails (`M987`)
+
+This optional RPC command relies on custom `//bridge:thumb`, `//bridge:thumb_done` lines understood by the paired screen firmware fork.
+
+The TFT sends `M987 S<hex encoded filename>` and optionally `P<slot token>`. The bridge resolves the file through the virtual SD list, then looks for a PNG in the same `.thumbs` folder (`<name>-300x300.png`, `-48x48.png` or any matching PNG), an embedded PNG in the G-code, or Cura's text image comments. It resizes the image to 70x70 RGB565 and streams 71 lines starting with `//bridge:thumb:00460046`, followed by one line of 280 hex characters per pixel row. The reply ends with `//bridge:thumb_done` or `//bridge:thumb_done:<slot token>`, then one `ok`. If no image is found the bridge sends just the done line and `ok`, so the screen can fall back to its placeholder icon.
 
 ---
 
