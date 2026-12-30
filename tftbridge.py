@@ -970,6 +970,11 @@ class TftBridge:
                     self._send('File opened: %s Size: %d\r\n' % (name, size))
                     logging.info("TFTBridge: print start -> File opened: %s "
                                  "Size: %d", name, size)
+                    if filename:
+                        # Ask the TFT to prefetch this file thumbnail for the
+                        # printing menu; it replies with a normal M987.
+                        self._send('//bridge:print_file:%s\r\n'
+                                   % filename.encode('utf-8').hex())
             elif state == 'paused' and prev == 'printing':
                 if not own and self.host_actions:
                     self._send('//action:pause\r\n')
